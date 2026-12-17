@@ -1,50 +1,109 @@
+
 pipeline {
   agent any
 
   tools {
     git 'Default'
-    nodejs 'NodeJS'
   }
 
-  options { timestamps() }
+  options {
+    timestamps()
+  }
 
   environment {
     NODE_ENV = 'test'
     CI = '1'
+
+    DOCKER = 'C:\\Users\\Anshu Ram\\AppData\\Local\\Programs\\DockerDesktop\\resources\\bin\\docker.exe'
+    IMAGE_NAME = 'my-playwright-framework'
   }
 
   stages {
+
     stage('Checkout') {
       steps {
         checkout scm
       }
     }
 
-    stage('Install Dependencies') {
+    stage('Prepare Environment') {
       steps {
-        powershell 'npm ci'
+        powershell '''
+          if (!(Test-Path ".env") -and (Test-Path ".env.example")) {
+            Copy-Item ".env.example" ".env"
+          }
+
+          New-Item -ItemType Directory -Force -Path "playwright-report" | Out-Null
+          New-Item -ItemType Directory -Force -Path "allure-results" | Out-Null
+          New-Item -ItemType Directory -Force -Path "test-results" | Out-Null
+          New-Item -ItemType Directory -Force -Path "results" | Out-Null
+
+          Remove-Item "playwright-report/*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "allure-results/*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "test-results/*" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "results/*" -Recurse -Force -ErrorAction SilentlyContinue
+        '''
       }
     }
 
-    stage('Install Playwright Browsers & Dependencies') {
+    stage('Docker Build') {
       steps {
-        powershell 'npx playwright install --with-deps'
-        powershell 'Copy-Item .env.example .env -ErrorAction SilentlyContinue'
+        powershell '''
+          & $env:DOCKER build -t "$env:IMAGE_NAME:$env:BUILD_NUMBER" .
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+        '''
       }
     }
 
-    stage('Run Playwright Tests') {
+    stage('Run Playwright Tests in Docker') {
       steps {
-        powershell 'npx playwright test'
+        powershell '''
+          $image = "$env:IMAGE_NAME`:$env:BUILD_NUMBER"
+
+          $dockerArgs = @(
+            "run",
+            "--rm",
+            "--ipc=host",
+            "-v", "${env:WORKSPACE}\\playwright-report:/app/playwright-report",
+            "-v", "${env:WORKSPACE}\\allure-results:/app/allure-results",
+            "-v", "${env:WORKSPACE}\\test-results:/app/test-results",
+            "-v", "${env:WORKSPACE}\\results:/app/results"
+          )
+
+          if (Test-Path ".env") {
+            $dockerArgs += @(
+              "-v",
+              "${env:WORKSPACE}\\.env:/app/.env:ro"
+            )
+          }
+
+          $dockerArgs += $image
+
+          & $env:DOCKER @dockerArgs
+
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+        '''
       }
     }
   }
 
   post {
     always {
+
       archiveArtifacts artifacts: 'playwright-report/**,allure-results/**,test-results/**', allowEmptyArchive: true
+
       junit testResults: 'results/junit.xml', allowEmptyResults: true
-      allure includeProperties: false, commandline: 'Allure', results: [[path: 'allure-results']]
+
+      allure(
+        includeProperties: false,
+        commandline: 'Allure',
+        results: [[path: 'allure-results']]
+      )
 
       publishHTML([
         allowMissing: true,
@@ -54,10 +113,6 @@ pipeline {
         reportFiles: 'index.html',
         reportName: 'Playwright HTML Report'
       ])
-  
-    }
-    success {
-      powershell 'Remove-Item -Recurse -Force allure-results -ErrorAction SilentlyContinue'
     }
   }
-} 
+}
